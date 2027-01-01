@@ -24,12 +24,15 @@ struct Report {
 
 fn main() {
     let mut json = false;
+    let mut interactive = false;
     let mut files = Vec::new();
     for arg in env::args().skip(1) {
         match arg.as_str() {
             "--json" => json = true,
+            "-i" | "--interactive" => interactive = true,
             "-h" | "--help" => {
                 println!("用法: bpm-offset [--json] <音频文件>...");
+                println!("      bpm-offset            (无参数双击/终端运行进入交互模式)");
                 println!("输出 BPM、第一拍延迟 (ms) 和节拍网格相位 (ms)。");
                 println!("支持 MP3/WAV/FLAC/OGG Vorbis, 无需 ffmpeg。");
                 return;
@@ -37,55 +40,31 @@ fn main() {
             _ => files.push(arg),
         }
     }
+    // 双击 exe (无参数且连着终端) 直接进交互模式, 窗口不会一闪而过
+    if interactive || (files.is_empty() && std::io::IsTerminal::is_terminal(&std::io::stdin())) {
+        run_interactive(json);
+        return;
+    }
     if files.is_empty() {
         eprintln!("用法: bpm-offset [--json] <音频文件>...");
         exit(2);
     }
+    if !run_files(&files, json) {
+        exit(1);
+    }
+}
 
+/// 逐个分析并打印, 返回是否全部成功。
+fn run_files(files: &[String], json: bool) -> bool {
     let mut failed = false;
     let mut json_items = Vec::new();
-    for file in &files {
+    for file in files {
         match decode(Path::new(file)).and_then(|y| analyze(&y)) {
             Ok(r) => {
                 if json {
-                    json_items.push(format!(
-                        "{{\"file\":{},\"duration_s\":{:.2},\"bpm\":{:.1},\"half_bpm\":{:.1},\"double_bpm\":{:.1},\"confidence_r\":{:.3},\"grid_phase_ms\":{:.1},\"first_sound_ms\":{:.1},\"first_beat_ms\":{:.1},\"candidates\":[{}]}}",
-                        json_str(file),
-                        r.duration_s,
-                        r.bpm,
-                        r.bpm / 2.0,
-                        r.bpm * 2.0,
-                        r.confidence,
-                        r.grid_phase_ms,
-                        r.first_sound_ms,
-                        r.first_beat_ms,
-                        r.candidates
-                            .iter()
-                            .map(|(b, c)| format!("{{\"bpm\":{b:.1},\"r\":{c:.3}}}"))
-                            .collect::<Vec<_>>()
-                            .join(",")
-                    ));
+                    json_items.push(report_json(file, &r));
                 } else {
-                    println!("{file}");
-                    println!(
-                        "  BPM {:.1}  (半速 {:.1} / 倍速 {:.1}, 自相关 r={:.3})",
-                        r.bpm,
-                        r.bpm / 2.0,
-                        r.bpm * 2.0,
-                        r.confidence
-                    );
-                    println!(
-                        "  第一拍 {:.1} ms  (网格相位 {:.1} ms, 第一声 {:.1} ms, 时长 {:.2}s)",
-                        r.first_beat_ms, r.grid_phase_ms, r.first_sound_ms, r.duration_s
-                    );
-                    println!(
-                        "  候选: {}",
-                        r.candidates
-                            .iter()
-                            .map(|(b, c)| format!("{b:.1} (r={c:.3})"))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    );
+                    print_report(file, &r);
                 }
             }
             Err(e) => {
@@ -97,9 +76,103 @@ fn main() {
     if json {
         println!("[{}]", json_items.join(","));
     }
-    if failed {
-        exit(1);
+    !failed
+}
+
+fn print_report(file: &str, r: &Report) {
+    println!("{file}");
+    println!(
+        "  BPM {:.1}  (半速 {:.1} / 倍速 {:.1}, 自相关 r={:.3})",
+        r.bpm,
+        r.bpm / 2.0,
+        r.bpm * 2.0,
+        r.confidence
+    );
+    println!(
+        "  第一拍 {:.1} ms  (网格相位 {:.1} ms, 第一声 {:.1} ms, 时长 {:.2}s)",
+        r.first_beat_ms, r.grid_phase_ms, r.first_sound_ms, r.duration_s
+    );
+    println!(
+        "  候选: {}",
+        r.candidates
+            .iter()
+            .map(|(b, c)| format!("{b:.1} (r={c:.3})"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+}
+
+fn report_json(file: &str, r: &Report) -> String {
+    format!(
+        "{{\"file\":{},\"duration_s\":{:.2},\"bpm\":{:.1},\"half_bpm\":{:.1},\"double_bpm\":{:.1},\"confidence_r\":{:.3},\"grid_phase_ms\":{:.1},\"first_sound_ms\":{:.1},\"first_beat_ms\":{:.1},\"candidates\":[{}]}}",
+        json_str(file),
+        r.duration_s,
+        r.bpm,
+        r.bpm / 2.0,
+        r.bpm * 2.0,
+        r.confidence,
+        r.grid_phase_ms,
+        r.first_sound_ms,
+        r.first_beat_ms,
+        r.candidates
+            .iter()
+            .map(|(b, c)| format!("{{\"bpm\":{b:.1},\"r\":{c:.3}}}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    )
+}
+
+/// 交互模式: 拖入/粘贴文件路径回车分析, 可连续测多首。
+fn run_interactive(mut json: bool) {
+    use std::io::Write;
+    println!("bpm-offset 交互模式");
+    println!("把音频文件拖进窗口 (或粘贴路径) 后回车; 输入 json 切换 JSON 输出, q 退出。");
+    let stdin = std::io::stdin();
+    loop {
+        print!("\n音频文件> ");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        if stdin.read_line(&mut line).unwrap_or(0) == 0 {
+            println!();
+            break; // EOF / Ctrl+Z
+        }
+        let line = line.trim().trim_start_matches('\u{feff}');
+        match line.to_ascii_lowercase().as_str() {
+            "" => continue,
+            "q" | "quit" | "exit" => break,
+            "help" | "?" => {
+                println!("拖入/粘贴一个或多个文件路径回车分析; json 切换输出格式; q 退出。");
+                continue;
+            }
+            "json" => {
+                json = !json;
+                println!("JSON 输出: {}", if json { "开" } else { "关" });
+                continue;
+            }
+            _ => {}
+        }
+        run_files(&parse_paths(line), json);
     }
+}
+
+/// 解析一行输入里的路径: 有引号按引号分段 (拖入多个文件), 无引号整行当一个路径。
+fn parse_paths(line: &str) -> Vec<String> {
+    if !line.contains('"') {
+        return vec![line.trim_matches('\'').to_string()];
+    }
+    let mut paths = Vec::new();
+    let mut rest = line;
+    while let Some(start) = rest.find('"') {
+        rest = &rest[start + 1..];
+        match rest.find('"') {
+            Some(end) => {
+                paths.push(rest[..end].to_string());
+                rest = &rest[end + 1..];
+            }
+            None => break,
+        }
+    }
+    paths
 }
 
 fn json_str(s: &str) -> String {
@@ -433,6 +506,19 @@ mod tests {
             "first={}",
             r.first_beat_ms
         );
+    }
+
+    #[test]
+    fn parses_dragged_paths() {
+        assert_eq!(
+            parse_paths(r#""C:\a b\song.mp3""#),
+            vec![r"C:\a b\song.mp3"]
+        );
+        assert_eq!(
+            parse_paths(r#""a.mp3" "b c.wav""#),
+            vec!["a.mp3", "b c.wav"]
+        );
+        assert_eq!(parse_paths("plain path.mp3"), vec!["plain path.mp3"]);
     }
 
     #[test]

@@ -12,6 +12,8 @@ bpm-offset song1.mp3 song2.wav
 bpm-offset --json song.mp3
 ```
 
+无参数运行（或双击 exe）进入**交互模式**：把音频文件拖进窗口回车即可，可连续测多首；输入 `json` 切换 JSON 输出，`q` 退出。
+
 输出示例：
 
 ```text
